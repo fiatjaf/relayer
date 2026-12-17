@@ -151,8 +151,10 @@ func (s *Server) doEvent(ctx context.Context, ws *WebSocket, request []json.RawM
 				// check if this can be deleted
 				if target.Kind == nostr.KindGiftWrap {
 					if !target.Tags.ContainsAny("p", []string{evt.PubKey}) {
-						ws.WriteJSON(nostr.OKEnvelope{EventID: evt.ID, OK: false, Reason: "only the recipient can delete gift-wrapped"})
-						return ""
+						// only the recipient can delete a gift wrap; skip it
+						// silently, as an absent event, so that the reply does
+						// not tell others that it exists
+						continue
 					}
 				} else if target.PubKey != evt.PubKey {
 					ws.WriteJSON(nostr.OKEnvelope{EventID: evt.ID, OK: false, Reason: "insufficient permissions"})
@@ -408,7 +410,9 @@ func (s *Server) doAuth(ctx context.Context, ws *WebSocket, request []json.RawMe
 			return "failed to decode auth event: " + err.Error()
 		}
 		if pubkey, ok := nip42.ValidateAuthEvent(&evt, ws.challenge, auther.ServiceURL()); ok {
+			ws.authedMu.Lock()
 			ws.authed = pubkey
+			ws.authedMu.Unlock()
 			ws.WriteJSON(nostr.OKEnvelope{EventID: evt.ID, OK: true})
 		} else {
 			ws.WriteJSON(nostr.OKEnvelope{EventID: evt.ID, OK: false, Reason: "error: failed to authenticate"})
