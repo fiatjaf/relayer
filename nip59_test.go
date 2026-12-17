@@ -3,6 +3,7 @@ package relayer
 import (
 	"context"
 	"encoding/json"
+	"strings"
 	"testing"
 	"time"
 
@@ -239,5 +240,89 @@ func TestNIP59_GiftWrap_NonAutherRelay(t *testing.T) {
 	typ, _ := readMsg(t, conn)
 	if typ != "EOSE" {
 		t.Fatalf("expected EOSE (no auth required), got %s", typ)
+	}
+}
+
+func publishGiftWrap(t *testing.T, conn *websocket.Conn, recipient string) nostr.Event {
+	t.Helper()
+	evt := nostr.Event{
+		Kind:      nostr.KindGiftWrap,
+		CreatedAt: nostr.Now(),
+		Tags:      nostr.Tags{{"p", recipient}},
+		Content:   "ciphertext",
+	}
+	evt.Sign(nostr.GeneratePrivateKey())
+	conn.WriteJSON([]interface{}{"EVENT", evt})
+	if typ, _ := readMsg(t, conn); typ != "OK" {
+		t.Fatalf("expected OK, got %s", typ)
+	}
+	return evt
+}
+
+// A new gift wrap is only delivered live to its recipient, even to
+// subscriptions whose filters do not name kind 1059.
+func TestNIP59_GiftWrap_LiveDeliveryOnlyToRecipient(t *testing.T) {
+	srv := startAutherRelay(t)
+	defer srv.Shutdown(context.TODO())
+
+	recipientSK := nostr.GeneratePrivateKey()
+	recipient, _ := nostr.GetPublicKey(recipientSK)
+
+	stranger := dialTestWS(t, srv.Addr)
+	authenticate(t, stranger, nostr.GeneratePrivateKey(), "ws://"+srv.Addr)
+	anonymous := dialTestWS(t, srv.Addr)
+	owner := dialTestWS(t, srv.Addr)
+	authenticate(t, owner, recipientSK, "ws://"+srv.Addr)
+	for _, conn := range []*websocket.Conn{stranger, anonymous, owner} {
+		conn.WriteJSON([]interface{}{"REQ", "live", nostr.Filter{Tags: nostr.TagMap{"p": []string{recipient}}}})
+		if typ, _ := readMsg(t, conn); typ != "EOSE" {
+			t.Fatalf("expected EOSE, got %s", typ)
+		}
+	}
+
+	publisher := dialTestWS(t, srv.Addr)
+	wrap := publishGiftWrap(t, publisher, recipient)
+
+	typ, raw := readMsg(t, owner)
+	var got nostr.Event
+	if typ != "EVENT" || json.Unmarshal(raw[2], &got) != nil || got.ID != wrap.ID {
+		t.Fatalf("recipient: expected the gift wrap, got %s", typ)
+	}
+	for name, conn := range map[string]*websocket.Conn{"stranger": stranger, "anonymous": anonymous} {
+		conn.SetReadDeadline(time.Now().Add(300 * time.Millisecond))
+		if _, msg, err := conn.ReadMessage(); err == nil {
+			t.Errorf("%s: gift wrap delivered: %s", name, msg)
+		}
+	}
+}
+
+// Deleting a gift wrap one is not a recipient of gets the same reply as
+// deleting an event that does not exist, and leaves it in place.
+func TestNIP59_GiftWrap_DeletionByOthers(t *testing.T) {
+	srv := startAutherRelay(t)
+	defer srv.Shutdown(context.TODO())
+
+	conn := dialTestWS(t, srv.Addr)
+	recipient, _ := nostr.GetPublicKey(nostr.GeneratePrivateKey())
+	wrap := publishGiftWrap(t, conn, recipient)
+
+	sk := nostr.GeneratePrivateKey()
+	for _, target := range []string{wrap.ID, strings.Repeat("0", 64)} {
+		del := nostr.Event{Kind: 5, CreatedAt: nostr.Now(), Tags: nostr.Tags{{"e", target}}}
+		del.Sign(sk)
+		conn.WriteJSON([]interface{}{"EVENT", del})
+		typ, raw := readMsg(t, conn)
+		var ok bool
+		var reason string
+		json.Unmarshal(raw[2], &ok)
+		json.Unmarshal(raw[3], &reason)
+		if typ != "OK" || !ok || reason != "" {
+			t.Errorf("deleting %s: got %s %s", target, raw[2], raw[3])
+		}
+	}
+
+	ch, _ := srv.relay.Storage(context.TODO()).QueryEvents(context.TODO(), nostr.Filter{IDs: []string{wrap.ID}})
+	if _, found := <-ch; !found {
+		t.Error("gift wrap was deleted by a non-recipient")
 	}
 }

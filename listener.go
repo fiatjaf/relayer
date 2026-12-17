@@ -164,9 +164,19 @@ type listenerDelivery struct {
 }
 
 func (s *Server) notifyListeners(event *nostr.Event) {
+	// NIP-59: gift wraps only go to the connections authenticated as one of
+	// their recipients, as for stored ones, whatever the filters say
+	_, auther := s.relay.(Auther)
+	giftWrap := auther && (event.Kind == nostr.KindGiftWrap || event.Kind == 21059)
+
 	s.listenersMu.RLock()
 	deliveries := make([]listenerDelivery, 0, len(s.listeners))
 	for ws, subs := range s.listeners {
+		if giftWrap {
+			if pubkey := ws.authedPubkey(); pubkey == "" || !event.Tags.ContainsAny("p", []string{pubkey}) {
+				continue
+			}
+		}
 		for id, listener := range subs {
 			if !listener.filters.Match(event) {
 				continue

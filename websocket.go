@@ -18,14 +18,22 @@ type WebSocket struct {
 	disconnected bool
 	requests     map[string]*subscriptionRequest
 
-	// nip42
+	// nip42; authed is written under authedMu, which is only needed to read
+	// it from outside the connection's own goroutine (see authedPubkey)
 	challenge string
 	authed    string
+	authedMu  sync.RWMutex
 	limiter   *rate.Limiter
 
 	// nip77
 	negsMu sync.Mutex
 	negs   map[string]*negSession
+}
+
+func (ws *WebSocket) authedPubkey() string {
+	ws.authedMu.RLock()
+	defer ws.authedMu.RUnlock()
+	return ws.authed
 }
 
 func (ws *WebSocket) WriteJSON(any interface{}) error {
